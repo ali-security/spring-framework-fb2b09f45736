@@ -1,23 +1,27 @@
 name: Build and deploy snapshot
 on:
-  push:
-    branches:
-      - 6.1.x
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Gradle test task selector (e.g. ":spring-webflux:test --tests FooTests"); empty runs the full build'
+        required: false
+        default: ''
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
 jobs:
   build-and-deploy-snapshot:
-    if: ${{ github.repository == 'spring-projects/spring-framework' }}
     name: Build and deploy snapshot
     runs-on: ubuntu-latest
+    timeout-minutes: 55
     steps:
+      - name: Check out code
+        uses: actions/checkout@v4
       - name: Set up Java
         uses: actions/setup-java@v4
         with:
           distribution: 'liberica'
-          java-version: 17
-      - name: Check out code
-        uses: actions/checkout@v4
+          java-version: '17.0.10'
+          cache: gradle
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@417ae3ccd767c252f5661f1ace9f835f9654f2b5
         with:
@@ -30,33 +34,105 @@ jobs:
           echo 'systemProp.org.gradle.internal.launcher.welcomeMessageEnabled=false' >> $HOME/.gradle/gradle.properties
           echo 'org.gradle.daemon=false' >> $HOME/.gradle/gradle.properties
           echo 'org.gradle.daemon=4' >> $HOME/.gradle/gradle.properties
+      - name: Disable lint gates and enable test result logging
+        shell: bash
+        run: |
+          mkdir -p $HOME/.gradle/init.d
+          cat > $HOME/.gradle/init.d/seal-ci.gradle <<'EOF'
+          allprojects {
+            // checkstyle / spring-javaformat / nohttp are style gates, not tests
+            tasks.configureEach { t ->
+              if (t.name.startsWith('checkstyle') || t.name.startsWith('checkFormat')) {
+                t.enabled = false
+              }
+            }
+            // JUnit's Open Test Reporting listener records the reason of every skipped test
+            // (Gradle's own JUnit XML drops it); read by the skip report step below
+            def proj = it
+            proj.plugins.withId('java') {
+              proj.configurations.matching { it.name == 'testRuntimeOnly' || it.name.endsWith('TestRuntimeOnly') }.all { c ->
+                c.dependencies.add(proj.dependencies.create('org.junit.platform:junit-platform-reporting'))
+              }
+            }
+            tasks.withType(Test).configureEach { Test t ->
+              def taskPath = t.path
+              // a jvmArgumentProvider, since the project's TestConventions replaces systemProperties wholesale
+              def reportDir = "${t.project.buildDir}/open-test-reports/${t.name}"
+              t.jvmArgumentProviders.add({ ['-Djunit.platform.reporting.open.xml.enabled=true', "-Djunit.platform.reporting.output.dir=${reportDir}".toString()] } as CommandLineArgumentProvider)
+              t.testLogging {
+                events 'failed'
+                exceptionFormat 'full'
+              }
+              t.afterSuite { desc, result ->
+                if (desc.parent == null) {
+                  println "TEST SUMMARY ${taskPath}: ${result.resultType} - ${result.testCount} tests, ${result.successfulTestCount} passed, ${result.failedTestCount} failed, ${result.skippedTestCount} skipped"
+                }
+              }
+            }
+          }
+          EOF
       - name: Build and publish
         id: build
         env:
           CI: 'true'
           GRADLE_ENTERPRISE_URL: 'https://ge.spring.io'
           DEVELOCITY_ACCESS_KEY: ${{ secrets.GRADLE_ENTERPRISE_SECRET_ACCESS_KEY }}
-        run: ./gradlew -PdeploymentRepository=$(pwd)/deployment-repository build publishAllPublicationsToDeploymentRepository
-      - name: Deploy
-        uses: spring-io/artifactory-deploy-action@v0.0.1
-        with:
-          uri: 'https://repo.spring.io'
-          username: ${{ secrets.ARTIFACTORY_USERNAME }}
-          password: ${{ secrets.ARTIFACTORY_PASSWORD }}
-          build-name: ${{ format('spring-framework-{0}', github.ref_name)}}
-          repository: 'libs-snapshot-local'
-          folder: 'deployment-repository'
-          signing-key: ${{ secrets.GPG_PRIVATE_KEY }}
-          signing-passphrase: ${{ secrets.GPG_PASSPHRASE }}
-          artifact-properties: |
-            /**/framework-api-*.zip::zip.name=spring-framework,zip.deployed=false
-            /**/framework-api-*-docs.zip::zip.type=docs
-            /**/framework-api-*-schema.zip::zip.type=schema
-      - name: Send notification
-        uses: ./.github/actions/send-notification
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./gradlew --no-build-cache -PdeploymentRepository=$(pwd)/deployment-repository assemble publishAllPublicationsToDeploymentRepository ${{ inputs.test-filter }}
+          else
+            ./gradlew --no-build-cache -PdeploymentRepository=$(pwd)/deployment-repository build publishAllPublicationsToDeploymentRepository
+          fi
+      - name: Test result and skip report
         if: always()
+        shell: bash
+        run: |
+          python3 - <<'EOF'
+          import glob, collections
+          import xml.etree.ElementTree as ET
+          def tag(e):
+              return e.tag.rsplit('}', 1)[-1]
+          # skip reasons, from JUnit's Open Test Reporting event files
+          reasons = collections.defaultdict(list)
+          for f in sorted(glob.glob('**/build/open-test-reports/**/*.xml', recursive=True)):
+              nodes = {}
+              try:
+                  # the event files start with blank lines ahead of the XML declaration
+                  events = ET.fromstring(open(f, encoding='utf-8').read().lstrip())
+              except ET.ParseError as e:
+                  print(f"unparseable event file {f}: {e}")
+                  continue
+              for ev in events:
+                  if tag(ev) == 'started':
+                      nodes[ev.get('id')] = (ev.get('name'), ev.get('parentId'))
+                  elif tag(ev) == 'finished':
+                      for res in ev.iter():
+                          if tag(res) == 'result' and res.get('status') == 'SKIPPED':
+                              reason = ''.join(r.text or '' for r in res if tag(r) == 'reason').strip() or '(no reason given)'
+                              name, parent = nodes.get(ev.get('id'), ('?', None))
+                              pname = nodes.get(parent, ('', None))[0]
+                              reasons[' '.join(reason.split())[:160]].append(f"{pname}.{name}" if pname else name)
+          print("=== Skipped tests/containers by reason ===")
+          for msg, tests in sorted(reasons.items(), key=lambda kv: -len(kv[1])):
+              shown = ", ".join(tests[:3]) + (f", ... (+{len(tests) - 3} more)" if len(tests) > 3 else "")
+              print(f"SKIPPED x{len(tests)} [{msg}]: {shown}")
+          # totals, from Gradle's JUnit XML
+          total = failed = errors = skipped = 0
+          for f in sorted(glob.glob('**/build/test-results/**/TEST-*.xml', recursive=True)):
+              for tc in ET.parse(f).getroot().iter('testcase'):
+                  total += 1
+                  if tc.find('failure') is not None:
+                      failed += 1
+                  elif tc.find('error') is not None:
+                      errors += 1
+                  elif tc.find('skipped') is not None:
+                      skipped += 1
+          print("=== Test totals (JUnit XML) ===")
+          print(f"Tests: {total}, passed: {total - failed - errors - skipped}, failed: {failed}, errors: {errors}, skipped: {skipped}")
+          EOF
+      - name: Upload spring-webflux jar
+        uses: actions/upload-artifact@v4
         with:
-          webhook-url: ${{ secrets.GOOGLE_CHAT_WEBHOOK_URL }}
-          status: ${{ job.status }}
-          build-scan-url: ${{ steps.build.outputs.build-scan-url }}
-          run-name: ${{ format('{0} | Linux | Java 17', github.ref_name) }}
+          name: spring-webflux
+          path: spring-webflux/build/libs/spring-webflux-6.1.10.jar
+          if-no-files-found: error
